@@ -35,10 +35,29 @@ export default async function handler(req: NextApiRequest, res: NextApiResponse)
   const { range, interval: yInterval } = mapInterval(interval);
 
   try {
-    const url = `https://query1.finance.yahoo.com/v8/finance/chart/${encodeURIComponent(symbol)}?range=${encodeURIComponent(range)}&interval=${encodeURIComponent(yInterval)}&includePrePost=true&events=div%2Csplit`;
-    const r = await fetch(url, { headers: { 'User-Agent': 'Mozilla/5.0' } });
+    const buildUrl = (host: string) => `https://${host}/v8/finance/chart/${encodeURIComponent(symbol)}?range=${encodeURIComponent(range)}&interval=${encodeURIComponent(yInterval)}&includePrePost=true&events=div%2Csplit`;
+
+    const controller = new AbortController();
+    const timeoutMs = 25000;
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
+
+    // First try query1 with IPv4 preference via global config; on failure, retry query2
+    const doFetch = async (host: string) => {
+      return fetch(buildUrl(host), {
+        headers: { 'User-Agent': 'Mozilla/5.0' },
+        signal: controller.signal,
+      });
+    };
+
+    let r = await doFetch('query1.finance.yahoo.com');
     if (!r.ok) {
-      return res.status(r.status).json({ error: `Upstream error ${r.status}` });
+      // retry on alternate edge
+      r = await doFetch('query2.finance.yahoo.com');
+    }
+    clearTimeout(timer);
+
+    if (!r.ok) {
+      return res.status(r.status).json({ error: `Upstream error ${r.status}`, provider: 'yahoo' });
     }
     const json = await r.json();
     const result = json?.chart?.result?.[0];
@@ -59,9 +78,10 @@ export default async function handler(req: NextApiRequest, res: NextApiResponse)
     const sliced = typeof last === 'string' ? candles.slice(-parseInt(last)) : candles;
     res.setHeader('Cache-Control', 's-maxage=10, stale-while-revalidate=30');
     return res.status(200).json({ candles: sliced });
-  } catch (e) {
+  } catch (e: any) {
+    const isAbort = e?.name === 'AbortError';
     console.error('Yahoo chart proxy error:', e);
-    return res.status(502).json({ error: 'Failed to fetch chart from Yahoo' });
+    return res.status(502).json({ error: 'Failed to fetch chart from Yahoo', provider: 'yahoo', reason: isAbort ? 'timeout' : 'network' });
   }
 }
 

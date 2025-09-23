@@ -1,3 +1,25 @@
+## Filings integration (local dev)
+
+Environment variables (.env.local):
+
+```
+SEC_API_KEY=your-sec-api-io-key
+SEC_USER_AGENT=your-name your-email@example.com
+OPENAI_API_KEY=your-openai-key
+FILINGS_DIR=./storage/filings
+BASE_URL=http://localhost:3000
+DATABASE_URL=postgres://user:pass@localhost:5432/app
+```
+
+Endpoints:
+
+- `GET /api/filings/search?q=apple&ticker=AAPL&form=10-K,10-Q&size=10`
+- `GET /api/filings/proxy?url=ENCODED_URL` (embed-safe proxy)
+
+UI:
+
+- Use `window.OPEN_FILING({ url })` or `window.OPEN_CITATION({ url, accession, spanId })` to open the Filings tab in `pages/wrapper.tsx`.
+
 # AI Trading Dashboard
 
 A production-ready Next.js web application that combines real-time cryptocurrency charting with AI-powered trading assistance.

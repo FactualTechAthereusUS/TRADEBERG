@@ -9,9 +9,19 @@ interface TradingPair {
   baseAsset: string;
   quoteAsset: string;
   displayName: string;
-  source?: 'binance' | 'yahoo';
+  source?: 'binance' | 'yahoo' | 'dex';
   dexChain?: string;
   dexAddress?: string;
+}
+
+// Map common Binance USDT crypto symbols to Yahoo Finance tickers for deep history
+function mapBinanceToYahoo(symbol: string): string {
+  const sym = symbol.toUpperCase();
+  if (sym.endsWith('USDT')) {
+    const base = sym.slice(0, -4); // strip USDT
+    return `${base}-USD`;
+  }
+  return sym;
 }
 
 interface TimeFrame {
@@ -36,11 +46,17 @@ const tradingPairs: TradingPair[] = [
 
 const timeFrames: TimeFrame[] = [
   { value: '1m', label: '1m' },
+  { value: '3m', label: '3m' },
   { value: '5m', label: '5m' },
   { value: '15m', label: '15m' },
+  { value: '30m', label: '30m' },
   { value: '1h', label: '1h' },
+  { value: '2h', label: '2h' },
   { value: '4h', label: '4h' },
+  { value: '6h', label: '6h' },
+  { value: '12h', label: '12h' },
   { value: '1d', label: '1d' },
+  { value: '1w', label: '1w' },
 ];
 
 export default function Home() {
@@ -279,14 +295,22 @@ export default function Home() {
             >
               {/* Chart with overlaid controls */}
               <div className="h-full relative min-w-0">
-                <Chart symbol={selectedPair.symbol} interval={selectedTimeFrame.value} source={selectedPair.source || 'binance'} />
+                {(() => {
+                  const isCryptoBinance = (selectedPair.source || 'binance') === 'binance' && /USDT$/i.test(selectedPair.symbol);
+                  const isWeekly = selectedTimeFrame.value === '1w';
+                  const effectiveSource = isCryptoBinance && isWeekly ? 'yahoo' : (selectedPair.source || 'binance');
+                  const effectiveSymbol = isCryptoBinance && isWeekly ? mapBinanceToYahoo(selectedPair.symbol) : selectedPair.symbol;
+                  return (
+                    <Chart symbol={effectiveSymbol} interval={selectedTimeFrame.value} source={effectiveSource as any} />
+                  );
+                })()}
                 
                 {/* TradingView-style overlay controls */}
                 <div className="absolute top-4 left-4 z-10 flex items-center space-x-3">
                   {/* Ticker button with searchable popover */}
                   <div className="relative">
                     <button
-                      onClick={() => { setIsSymbolOpen(v => !v); setSymbolQuery(''); }}
+                      onClick={() => { try { (window as any).chartAPI?.openPalette?.(); } catch {}; setIsSymbolOpen(false); setSymbolQuery(''); }}
                       className="bg-black bg-opacity-80 backdrop-blur-sm border border-neutral-600 hover:border-neutral-500 text-white rounded-lg px-3 py-2 text-sm font-medium flex items-center space-x-2 focus:outline-none focus:ring-1 focus:ring-neutral-500"
                     >
                       <span>{selectedPair.displayName}</span>
@@ -320,7 +344,7 @@ export default function Home() {
                               .map(p => (
                                 <button
                                   key={`${p.symbol}-${p.source || 'binance'}`}
-                                  onClick={() => { setSelectedPair(p); setIsSymbolOpen(false); try { (window as any).chartAPI?.fitContent?.(); } catch {} }}
+                                  onClick={() => { setSelectedPair(p); setIsSymbolOpen(false); try { (window as any).chartAPI?.resetView?.(); } catch {} }}
                                   className={`w-full text-left px-3 py-2 text-sm hover:bg-neutral-900 ${selectedPair.symbol === p.symbol && selectedPair.source === p.source ? 'bg-neutral-900 text-white' : 'text-neutral-200'}`}
                                 >
                                   <div className="flex items-center justify-between">
@@ -335,7 +359,7 @@ export default function Home() {
                             {(dexResults || []).map(p => (
                               <button
                                 key={`${p.symbol}-dex`}
-                                onClick={() => { setSelectedPair(p); setIsSymbolOpen(false); try { (window as any).chartAPI?.fitContent?.(); } catch {} }}
+                                onClick={() => { setSelectedPair(p); setIsSymbolOpen(false); try { (window as any).chartAPI?.resetView?.(); } catch {} }}
                                 className={`w-full text-left px-3 py-2 text-sm hover:bg-neutral-900 ${selectedPair.symbol === p.symbol && selectedPair.source === 'dex' ? 'bg-neutral-900 text-white' : 'text-neutral-200'}`}
                               >
                                 <div className="flex items-center justify-between">
@@ -383,27 +407,30 @@ export default function Home() {
           {/* Desktop drag handle positioned between grid columns */}
           {!isMobile && isChatOpen && (
             <div
-              onMouseDown={(e) => {
-                e.preventDefault();
+              onPointerDown={(e) => {
                 const container = layoutRef.current;
                 if (!container) return;
+                e.preventDefault();
+                try { (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId); } catch {}
                 const rect = container.getBoundingClientRect();
                 const total = rect.width;
                 const minSidebar = 300;
                 const minChart = 400;
-                const onMove = (ev: MouseEvent) => {
+                const onMove = (ev: PointerEvent) => {
                   let proposedSidebar = rect.right - ev.clientX;
                   proposedSidebar = Math.max(minSidebar, Math.min(total - minChart, proposedSidebar));
                   setSidebarWidth(proposedSidebar);
                   try { (window as any).chartAPI?.resizeToContainer?.(); } catch {}
+                  try { window.dispatchEvent(new Event('resize')); } catch {}
                 };
-                const onUp = () => {
-                  window.removeEventListener('mousemove', onMove);
-                  window.removeEventListener('mouseup', onUp);
+                const onUp = (ev: PointerEvent) => {
+                  try { (e.currentTarget as HTMLElement).releasePointerCapture(e.pointerId); } catch {}
+                  window.removeEventListener('pointermove', onMove as any);
+                  window.removeEventListener('pointerup', onUp as any);
                   try { localStorage.setItem('kg_sidebar_width', String(sidebarWidth)); } catch {}
                 };
-                window.addEventListener('mousemove', onMove);
-                window.addEventListener('mouseup', onUp);
+                window.addEventListener('pointermove', onMove as any);
+                window.addEventListener('pointerup', onUp as any);
               }}
               className="absolute top-0 bottom-0 w-2 cursor-col-resize bg-neutral-900/40 hover:bg-neutral-700/60 rounded-sm"
               style={{ right: `${sidebarWidth}px`, zIndex: 40 }}

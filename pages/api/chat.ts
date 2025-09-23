@@ -14,6 +14,13 @@ interface ChatRequest {
     currentPrice: number | null;
     timestamp: string;
   };
+  multiFrames?: Array<{
+    timeframe: string;
+    image?: string; // data URL
+    error?: string;
+    price?: number | null;
+    timestamp?: string;
+  }>;
 }
 
 export default async function handler(req: NextApiRequest, res: NextApiResponse) {
@@ -22,7 +29,7 @@ export default async function handler(req: NextApiRequest, res: NextApiResponse)
   }
 
   try {
-    const { messages, chartScreenshot, marketData }: ChatRequest = req.body;
+    const { messages, chartScreenshot, marketData, multiFrames }: ChatRequest = req.body;
     
     // Check if OpenAI API key is available
     if (!process.env.OPENAI_API_KEY) {
@@ -70,7 +77,7 @@ CURRENT MARKET CONTEXT:
 
 Use this live market data to provide specific, actionable insights. Reference actual price levels and current market conditions in your analysis.` : ''}
 
-${chartScreenshot ? 'CHART ANALYSIS: You can see the current chart. Use your vision to analyze patterns, support/resistance levels, volume, and provide specific trading insights. NEVER mention that you cannot display images - you are meant to ANALYZE them, not display them.' : ''}
+${(chartScreenshot || (multiFrames && multiFrames.length)) ? 'CHART ANALYSIS: You can see one or more charts. Use your vision to analyze patterns, support/resistance levels, volume, and provide specific trading insights. NEVER mention that you cannot display images - you analyze them.' : ''}
 
 CHART CONTROL CAPABILITIES:
 You have FULL CONTROL over the trading interface. When users ask to analyze different pairs or timeframes, ALWAYS execute the commands:
@@ -99,14 +106,23 @@ MANDATORY EXAMPLES:
  - "Open Nvidia on 1h" → MUST include [CHANGE_PAIR:NVDA] and [CHANGE_TIMEFRAME:1h]
  - "Show Dow Jones" → MUST include [CHANGE_PAIR:^DJI]
 
-CRITICAL: EVERY request for pair or timeframe changes MUST include the corresponding commands. Execute first, then respond. Never just talk about switching - DO IT.`
+CRITICAL: EVERY request for pair or timeframe changes MUST include the corresponding commands. Execute first, then respond. Never just talk about switching - DO IT.
+
+MULTI-TIMEFRAME ANALYSIS PROTOCOL (when multiple frames are provided):
+- Review the frames in top-down order: 1d → 4h → 15m → 5m → 1m.
+- If a frame has missing data, state "No data for <tf>" and continue.
+- Identify trend, market structure, AVWAP/MA proxy (visual), SR zones, liquidity pools, and likely stop-loss clusters.
+- Deliver a single directional call (long/short/stand-aside) with conviction and a brief rationale.
+- Provide one primary trade idea with: entry, stop, 2–3 targets, ATR-ish buffer (describe qualitatively if ATR not available), and invalidate conditions.
+- Call out anticipated stop-loss hunts and manipulation risk (liquidity sweeps) before the move.
+- Be concise but complete. Output concrete levels and a clear plan.`
     };
 
     // Prepare messages for OpenAI API
     let apiMessages = [systemMessage, ...messages];
     
-    // If chart screenshot provided, add it to the last user message
-    if (chartScreenshot && messages.length > 0) {
+    // If single screenshot provided, add it to the last user message
+    if (chartScreenshot && messages.length > 0 && (!multiFrames || multiFrames.length === 0)) {
       const lastMessage = apiMessages[apiMessages.length - 1];
       if (lastMessage.role === 'user') {
         apiMessages[apiMessages.length - 1] = {
@@ -122,20 +138,50 @@ CRITICAL: EVERY request for pair or timeframe changes MUST include the correspon
       }
     }
 
-    const response = await fetch('https://api.openai.com/v1/chat/completions', {
+    // If multi-frame images provided, replace last user message with interleaved text+images
+    if (multiFrames && multiFrames.length > 0 && messages.length > 0) {
+      const lastMessage = apiMessages[apiMessages.length - 1];
+      const contentParts: any[] = [];
+      contentParts.push({ type: 'text', text: (typeof (lastMessage as any).content === 'string') ? (lastMessage as any).content : 'Analyze all provided timeframes.' });
+      for (const frame of multiFrames) {
+        if (frame.error) {
+          contentParts.push({ type: 'text', text: `NO_DATA ${frame.timeframe}: ${frame.error}` });
+          continue;
+        }
+        if (frame.image) {
+          contentParts.push({ type: 'text', text: `FRAME ${frame.timeframe} price=${frame.price ?? 'N/A'} time=${frame.timestamp || ''}` });
+          contentParts.push({ type: 'image_url', image_url: { url: frame.image } });
+        }
+      }
+      apiMessages[apiMessages.length - 1] = {
+        role: 'user',
+        content: contentParts
+      } as any;
+    }
+
+    const timeoutMs = Number(process.env.OPENAI_TIMEOUT_MS || 20000);
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), timeoutMs);
+    let response: Response;
+    try {
+      response = await fetch('https://api.openai.com/v1/chat/completions', {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
         'Authorization': `Bearer ${process.env.OPENAI_API_KEY}`,
       },
               body: JSON.stringify({
-          model: chartScreenshot ? 'gpt-4o' : 'gpt-4o',
+          model: (chartScreenshot || (multiFrames && multiFrames.length)) ? 'gpt-4o' : 'gpt-4o-mini',
           messages: apiMessages,
           max_tokens: 1000,
           temperature: 0.7,
           stream: false,
         }),
-    });
+        signal: controller.signal,
+      });
+    } finally {
+      clearTimeout(timeout);
+    }
 
     if (!response.ok) {
       throw new Error(`OpenAI API error: ${response.status}`);
