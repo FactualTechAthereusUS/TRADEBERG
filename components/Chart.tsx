@@ -23,7 +23,6 @@ interface BinanceKlineData {
 }
 
 const Chart: React.FC<ChartProps> = ({ symbol, interval, source = 'binance' }) => {
-  const MEASURE_ENABLED = false;
   const chartContainerRef = useRef<HTMLDivElement>(null);
   const chartRef = useRef<IChartApi | null>(null);
   const seriesRef = useRef<ISeriesApi<'Candlestick'> | null>(null);
@@ -60,7 +59,6 @@ const Chart: React.FC<ChartProps> = ({ symbol, interval, source = 'binance' }) =
   const rulerRef = useRef<{ start: Point; end: Point } | null>(null);
   const measureRafRef = useRef<number>(0);
   const forwardPanRef = useRef<boolean>(false);
-  const secPerBarRef = useRef<number>(60); // default 1m
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [selectionAnchor, setSelectionAnchor] = useState<{ x: number; y: number } | null>(null);
   const [measureVersion, setMeasureVersion] = useState<number>(0);
@@ -210,12 +208,6 @@ const Chart: React.FC<ChartProps> = ({ symbol, interval, source = 'binance' }) =
     return () => { window.removeEventListener('keydown', onKeyDown); window.removeEventListener('keyup', onKeyUp); };
   }, []);
 
-  // Keep seconds-per-bar in sync with interval changes
-  useEffect(() => {
-    const minutes = parseIntervalToMinutes(interval) || 1;
-    secPerBarRef.current = minutes * 60;
-  }, [interval]);
-
   const jumpToLatest = useCallback(() => {
     try {
       chartRef.current?.timeScale().fitContent();
@@ -231,7 +223,7 @@ const Chart: React.FC<ChartProps> = ({ symbol, interval, source = 'binance' }) =
       width: chartContainerRef.current.clientWidth,
       height: chartContainerRef.current.clientHeight,
       layout: {
-        background: { color: '#000000' },
+        background: { color: '#1a1a1a' },
         textColor: '#ffffff',
         fontSize: 12,
         fontFamily: 'Inter, sans-serif',
@@ -329,11 +321,6 @@ const Chart: React.FC<ChartProps> = ({ symbol, interval, source = 'binance' }) =
       } catch { setDateTip(null); }
     };
     chart.subscribeCrosshairMove(onCross);
-    // Estimate seconds-per-bar for projection beyond last candle
-    try {
-      const minutes = parseIntervalToMinutes(interval) || 1;
-      secPerBarRef.current = minutes * 60;
-    } catch {}
 
     return () => {
       window.removeEventListener('resize', handleResize);
@@ -396,8 +383,6 @@ const Chart: React.FC<ChartProps> = ({ symbol, interval, source = 'binance' }) =
             low: c.l,
             close: c.c,
           }));
-          const volByTime = new Map<number, number>();
-          for (const c of (j?.candles || [])) { volByTime.set(Math.floor(c.t / 1000), c.v || 0); }
           let merged = candlestickData;
           // 2) If daily/weekly and symbol looks like crypto USDT, prepend older Yahoo history
           const isHighTf = interval === '1d' || interval === '1w';
@@ -758,7 +743,12 @@ const Chart: React.FC<ChartProps> = ({ symbol, interval, source = 'binance' }) =
       <div className="absolute left-2 top-1/2 -translate-y-1/2 z-30 flex flex-col gap-3 p-2 bg-black/60 border border-neutral-700 rounded-2xl">
         {([
           ['cursor','◆'],
+          ['trend','/'],
           ['hline','─'],
+          ['text','T'],
+          ['brush','✎'],
+          ['measure','↔'],
+          ['erase','⌫'],
         ] as [typeof activeTool, string][]).map(([id, label]) => (
           <button
             key={id}
@@ -773,14 +763,6 @@ const Chart: React.FC<ChartProps> = ({ symbol, interval, source = 'binance' }) =
             <span className="text-[10px]">{label}</span>
           </button>
         ))}
-        <div className="h-0.5 mx-1 my-1 bg-neutral-800 rounded" />
-        <button
-          onClick={() => { setDrawings([]); setSelectedId(null); setSelectionAnchor(null); }}
-          className="w-9 h-9 rounded-lg border text-neutral-300 flex items-center justify-center bg-neutral-900 hover:bg-neutral-800 border-neutral-700"
-          title="Clear drawings"
-        >
-          <span className="text-[10px]">⌫</span>
-        </button>
       </div>
 
       {/* Vector overlay for drawings */}
@@ -889,9 +871,9 @@ const Chart: React.FC<ChartProps> = ({ symbol, interval, source = 'binance' }) =
           const x = e.clientX - rect.left;
           const y = e.clientY - rect.top;
           const ts = chartRef.current.timeScale();
+          const time = ts.coordinateToTime(x);
           const price = seriesRef.current.coordinateToPrice(y);
-          const tSec = coordinateToTimeSec(ts, x, lastTimeRef.current, secPerBarRef.current);
-          if (tSec == null || price == null) return;
+          if (time == null || price == null) return;
           // Default pan/interaction passthrough when not using a tool or measuring and no Shift
           if (activeTool === 'cursor' && !isMeasuring && !(e as any).shiftKey) {
             const container = chartContainerRef.current;
@@ -905,7 +887,7 @@ const Chart: React.FC<ChartProps> = ({ symbol, interval, source = 'binance' }) =
           }
           // Toggle measurement: Shift + left click to start; any left click (without Shift) to end
           if ((e as any).shiftKey && !isMeasuring) {
-            rulerRef.current = { start: { time: tSec as any, price }, end: { time: tSec as any, price } };
+            rulerRef.current = { start: { time: time as any, price }, end: { time: time as any, price } };
             setIsMeasuring(true);
             setMeasureVersion(v => v + 1);
             return;
@@ -917,16 +899,16 @@ const Chart: React.FC<ChartProps> = ({ symbol, interval, source = 'binance' }) =
             return;
           }
           if (activeTool === 'trend' || activeTool === 'measure') {
-            draftRef.current = { type: activeTool, p1: { time: tSec as any, price }, p2: { time: tSec as any, price } };
+            draftRef.current = { type: activeTool, p1: { time: time as any, price }, p2: { time: time as any, price } };
           } else if (activeTool === 'hline') {
             setDrawings((prev) => [{ id: `h_${Date.now()}`, type: 'hline', price }, ...prev]);
           } else if (activeTool === 'text') {
             const text = window.prompt('Text');
             if (text && text.trim()) {
-              setDrawings((prev) => [{ id: `t_${Date.now()}`, type: 'text', at: { time: tSec as any, price }, text: text.trim() }, ...prev]);
+              setDrawings((prev) => [{ id: `t_${Date.now()}`, type: 'text', at: { time: time as any, price }, text: text.trim() }, ...prev]);
             }
           } else if (activeTool === 'brush') {
-            draftRef.current = { type: 'brush', points: [{ time: tSec as any, price }] };
+            draftRef.current = { type: 'brush', points: [{ time: time as any, price }] };
           } else if (activeTool === 'erase') {
             // simple hit-test: remove closest within threshold in px
             const toPx = (p: Point) => {
@@ -987,10 +969,10 @@ const Chart: React.FC<ChartProps> = ({ symbol, interval, source = 'binance' }) =
             const x = e.clientX - rect.left;
             const y = e.clientY - rect.top;
             const ts = chartRef.current.timeScale();
+            const time = ts.coordinateToTime(x);
             const price = seriesRef.current.coordinateToPrice(y);
-            const tSec = coordinateToTimeSec(ts, x, lastTimeRef.current, secPerBarRef.current);
-            if (tSec != null && price != null) {
-              rulerRef.current = { start: rulerRef.current.start, end: { time: tSec as any, price } };
+            if (time != null && price != null) {
+              rulerRef.current = { start: rulerRef.current.start, end: { time: time as any, price } };
               if (measureRafRef.current === 0) {
                 measureRafRef.current = requestAnimationFrame(() => {
                   measureRafRef.current = 0;
@@ -1005,16 +987,16 @@ const Chart: React.FC<ChartProps> = ({ symbol, interval, source = 'binance' }) =
           const x = e.clientX - rect.left;
           const y = e.clientY - rect.top;
           const ts = chartRef.current.timeScale();
+          const time = ts.coordinateToTime(x);
           const price = seriesRef.current.coordinateToPrice(y);
-          const tSec = coordinateToTimeSec(ts, x, lastTimeRef.current, secPerBarRef.current);
-          if (tSec == null || price == null) return;
+          if (time == null || price == null) return;
           if (draftRef.current.type === 'trend' || draftRef.current.type === 'measure') {
-            draftRef.current = { ...draftRef.current, p2: { time: tSec as any, price } };
+            draftRef.current = { ...draftRef.current, p2: { time: time as any, price } };
           } else if (draftRef.current.type === 'brush') {
             const last = draftRef.current.points[draftRef.current.points.length - 1];
-            const dx = Math.abs((tSec as any) - last.time);
+            const dx = Math.abs((time as any) - last.time);
             const dy = Math.abs(price - last.price);
-            if (dx > 0 || dy > 0) draftRef.current.points.push({ time: tSec as any, price });
+            if (dx > 0 || dy > 0) draftRef.current.points.push({ time: time as any, price });
           }
           // force rerender via state flip
           setDrawings((prev) => [...prev]);
@@ -1041,11 +1023,8 @@ const Chart: React.FC<ChartProps> = ({ symbol, interval, source = 'binance' }) =
             if (d.points.length > 1) setDrawings((prev) => [{ id: `b_${Date.now()}`, type: 'brush', points: d.points } as Drawing, ...prev]);
           }
         }}
-        onPointerCancel={() => { forwardPanRef.current = false; rulerRef.current = null; setIsMeasuring(false); setMeasureVersion(v => v + 1); }}
-        onLostPointerCapture={() => { forwardPanRef.current = false; }}
         onDoubleClick={() => { if (rulerRef.current) { rulerRef.current = null; setIsMeasuring(false); setMeasureVersion(v => v + 1); } }}
         onContextMenu={(e) => { if (rulerRef.current) { e.preventDefault(); rulerRef.current = null; setIsMeasuring(false); setMeasureVersion(v => v + 1); } }}
-        onClick={(e) => { if (rulerRef.current && !(e as any).shiftKey) { rulerRef.current = null; setIsMeasuring(false); setMeasureVersion(v => v + 1); } }}
         onWheel={(e) => {
           // Forward wheel to the underlying chart canvas so zoom/scroll works even when a tool is active
           try {
@@ -1138,13 +1117,6 @@ const Chart: React.FC<ChartProps> = ({ symbol, interval, source = 'binance' }) =
         const pct = ((e.price - s.price) / s.price) * 100;
         const delta = e.price - s.price;
         const human = humanizeDuration(dtSec);
-        // Volume sum if available via data attribute on last fetch
-        let vol = 0;
-        try {
-          const start = Math.min(sSec, eSec); const end = Math.max(sSec, eSec);
-          const candles = (seriesRef.current as any)?._data?._series?._data || [];
-          // Fallback: we don't have direct volume in series; show only if accessible via DOM-less state (omitted for now)
-        } catch {}
         const tip = `${delta.toFixed(2)} (${pct.toFixed(2)}%)  ${bars} bars, ${human}`;
         return (
           <>
@@ -1273,34 +1245,4 @@ function copyPointerInit(e: PointerEvent | any): PointerEventInit {
     bubbles: true,
     cancelable: true,
   } as any;
-}
-
-function coordinateToTimeSec(ts: any, x: number, lastTimeSec: number | null, secPerBar: number): number | null {
-  try {
-    const t = ts.coordinateToTime(x);
-    if (t != null) return typeof t === 'number' ? t : timeToSec(t);
-  } catch {}
-  if (lastTimeSec != null) {
-    // Prefer logical coordinates which extrapolate beyond visible range
-    try {
-      const lx = ts.coordinateToLogical(x);
-      const llast = ts.timeToLogical(lastTimeSec as any);
-      if (typeof lx === 'number' && typeof llast === 'number') {
-        const bars = Math.round(lx - llast);
-        return lastTimeSec + bars * secPerBar;
-      }
-    } catch {}
-    // Fallback: compute from pixel spacing of last two bars
-    try {
-      const pxLast = ts.timeToCoordinate(lastTimeSec as any);
-      const pxPrev = ts.timeToCoordinate((lastTimeSec - secPerBar) as any);
-      if (pxLast != null && pxPrev != null) {
-        const spacing = pxLast - pxPrev || 1;
-        const bars = Math.round((x - pxLast) / spacing);
-        return lastTimeSec + bars * secPerBar;
-      }
-    } catch {}
-    return lastTimeSec;
-  }
-  return null;
 }

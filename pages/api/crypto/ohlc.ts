@@ -15,7 +15,7 @@ type RawKline = [
   string  // ignore
 ];
 
-type Candle = { t: number; o: number; h: number; l: number; c: number; v: number };
+type Candle = { t: number; o: number; h: number; l: number; c: number };
 
 export default async function handler(req: NextApiRequest, res: NextApiResponse) {
   if (req.method !== 'GET') {
@@ -53,7 +53,7 @@ export default async function handler(req: NextApiRequest, res: NextApiResponse)
 
     // If requested interval is 1m, just trim and return
     if (minutes === 1) {
-    const trimmed = oneMinuteCandles.slice(-outLimit);
+      const trimmed = oneMinuteCandles.slice(-outLimit);
       res.setHeader('Cache-Control', 's-maxage=5, stale-while-revalidate=20');
       return res.status(200).json({ candles: trimmed });
     }
@@ -117,7 +117,6 @@ function mapNativeToCandle(k: RawKline): Candle {
     h: parseFloat(k[2]),
     l: parseFloat(k[3]),
     c: parseFloat(k[4]),
-    v: parseFloat(k[5] as unknown as string) || 0,
   };
 }
 
@@ -129,13 +128,12 @@ function aggregate(candles: Candle[], minutes: number): Candle[] {
     const bucket = Math.floor(c.t / bucketMs) * bucketMs;
     const existing = byBucket.get(bucket);
     if (!existing) {
-      byBucket.set(bucket, { t: bucket, o: c.o, h: c.h, l: c.l, c: c.c, v: c.v });
+      byBucket.set(bucket, { t: bucket, o: c.o, h: c.h, l: c.l, c: c.c });
     } else {
       // open stays; close overrides with latest; high/low expand
       existing.c = c.c;
       if (c.h > existing.h) existing.h = c.h;
       if (c.l < existing.l) existing.l = c.l;
-      existing.v += c.v;
     }
   }
   return Array.from(byBucket.values()).sort((a, b) => a.t - b.t);
