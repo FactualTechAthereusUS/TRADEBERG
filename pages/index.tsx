@@ -3,6 +3,7 @@ import Head from 'next/head';
 import { motion, AnimatePresence } from 'framer-motion';
 import Chart from '../components/Chart';
 import ChatSidebar from '../components/ChatSidebar';
+import ExecutionPanel from '../components/ExecutionPanel';
 
 interface TradingPair {
   symbol: string;
@@ -63,9 +64,11 @@ export default function Home() {
   const [selectedPair, setSelectedPair] = useState<TradingPair>(tradingPairs[0]);
   const [selectedTimeFrame, setSelectedTimeFrame] = useState<TimeFrame>(timeFrames[2]);
   const [isChatOpen, setIsChatOpen] = useState(false);
+  const [isExecOpen, setIsExecOpen] = useState(false);
   const [isMobile, setIsMobile] = useState(true); // Start as mobile to prevent flash
   const [isLoading, setIsLoading] = useState(true);
   const [sidebarWidth, setSidebarWidth] = useState<number>(384); // default 96 * 4
+  const [execWidth, setExecWidth] = useState<number>(360);
   const layoutRef = useRef<HTMLDivElement | null>(null);
   const [isSymbolOpen, setIsSymbolOpen] = useState<boolean>(false);
   const [symbolQuery, setSymbolQuery] = useState<string>('');
@@ -83,10 +86,12 @@ export default function Home() {
       setIsMobile(mobile);
     };
 
-    // Load saved sidebar width
+    // Load saved widths
     try {
       const saved = localStorage.getItem('kg_sidebar_width');
       if (saved) setSidebarWidth(Math.max(300, Math.min(640, parseInt(saved))));
+      const execSaved = localStorage.getItem('kg_exec_width');
+      if (execSaved) setExecWidth(Math.max(300, Math.min(640, parseInt(execSaved))));
     } catch {}
 
     // Initial check
@@ -225,6 +230,16 @@ export default function Home() {
     } catch {}
   };
 
+  const toggleExec = () => {
+    setIsExecOpen(prev => !prev);
+    try {
+      requestAnimationFrame(() => {
+        const api = (window as any).chartAPI;
+        if (api && typeof api.resizeToContainer === 'function') api.resizeToContainer();
+      });
+    } catch {}
+  };
+
   if (isLoading) {
     return (
       <div className="min-h-screen bg-notion-bg flex items-center justify-center">
@@ -257,7 +272,12 @@ export default function Home() {
         <div
           ref={layoutRef}
           className="relative h-screen min-w-0 select-none grid"
-          style={!isMobile ? { gridTemplateColumns: isChatOpen ? `minmax(0,1fr) ${sidebarWidth}px` : 'minmax(0,1fr) 0px' } : { gridTemplateColumns: 'minmax(0,1fr)' }}
+          style={!isMobile ? (() => {
+            let cols = 'minmax(0,1fr)';
+            if (isExecOpen) cols += ` ${execWidth}px`;
+            if (isChatOpen) cols += ` ${sidebarWidth}px`;
+            return { gridTemplateColumns: cols } as any;
+          })() : { gridTemplateColumns: 'minmax(0,1fr)' }}
         >
           {/* Main Chart Area */}
           <motion.div 
@@ -265,12 +285,24 @@ export default function Home() {
             initial={{ opacity: 0 }}
             animate={{ opacity: 1 }}
           >
-            {/* Header with just chat toggle */}
+            {/* Header actions (chat + execution) */}
             <motion.div
               initial={{ opacity: 0, y: -20 }}
               animate={{ opacity: 1, y: 0 }}
-              className="absolute top-4 right-4 z-20"
+              className="absolute top-4 right-4 z-20 flex items-center gap-2"
             >
+              {/* Execution toggle (crypto only) */}
+              {((selectedPair.source || 'binance') === 'binance' && /USDT$/i.test(selectedPair.symbol)) && (
+                <button
+                  onClick={toggleExec}
+                  className={`bg-black bg-opacity-80 backdrop-blur-sm border border-neutral-600 hover:border-neutral-500 px-3 py-2 rounded-lg text-sm text-white transition-all ${
+                    isExecOpen ? 'bg-neutral-700 border-neutral-500' : 'hover:bg-neutral-800'
+                  }`}
+                  aria-label="Toggle Execution"
+                >
+                  Trade
+                </button>
+              )}
               <button
                 onClick={toggleChat}
                 className={`bg-black bg-opacity-80 backdrop-blur-sm border border-neutral-600 hover:border-neutral-500 p-3 rounded-lg transition-all duration-200 ${
@@ -390,10 +422,29 @@ export default function Home() {
                       </button>
                     ))}
                   </div>
+                  {/* Explicit Trade button on the left controls for discoverability */}
+                  {((selectedPair.source || 'binance') === 'binance' && /USDT$/i.test(selectedPair.symbol)) && (
+                    <button
+                      onClick={toggleExec}
+                      className="px-3 py-2 text-sm font-medium bg-black bg-opacity-80 backdrop-blur-sm border border-neutral-600 hover:border-neutral-500 rounded-lg text-white hover:bg-neutral-800"
+                    >
+                      Trade
+                    </button>
+                  )}
                 </div>
+                {/* Execution overlay removed; now rendered as middle column */}
               </div>
             </motion.div>
           </motion.div>
+
+          {/* Middle Execution column */}
+          {!isMobile && isExecOpen && ((selectedPair.source || 'binance') === 'binance' && /USDT$/i.test(selectedPair.symbol)) && (
+            <div className="relative z-30 flex-shrink-0 overflow-hidden">
+              <div className="h-full w-full flex items-start justify-center pt-16 px-2">
+                <ExecutionPanel symbol={selectedPair.symbol} onClose={() => setIsExecOpen(false)} />
+              </div>
+            </div>
+          )}
 
           {/* Single Chat Sidebar instance (mobile overlay + desktop panel) */}
           <AnimatePresence mode="wait">
@@ -404,7 +455,31 @@ export default function Home() {
             )}
           </AnimatePresence>
 
-          {/* Desktop drag handle positioned between grid columns */}
+          {/* Mobile Execution overlay */}
+          <AnimatePresence>
+            {isMobile && isExecOpen && ((selectedPair.source || 'binance') === 'binance' && /USDT$/i.test(selectedPair.symbol)) && (
+              <>
+                <motion.div
+                  initial={{ opacity: 0 }}
+                  animate={{ opacity: 1 }}
+                  exit={{ opacity: 0 }}
+                  className="fixed inset-0 bg-black/60 backdrop-blur-sm z-40"
+                  onClick={() => setIsExecOpen(false)}
+                />
+                <motion.div
+                  initial={{ x: '100%' }}
+                  animate={{ x: 0 }}
+                  exit={{ x: '100%' }}
+                  transition={{ type: 'tween', duration: 0.2 }}
+                  className="fixed right-0 top-0 bottom-0 z-50 p-4"
+                >
+                  <ExecutionPanel symbol={selectedPair.symbol} onClose={() => setIsExecOpen(false)} />
+                </motion.div>
+              </>
+            )}
+          </AnimatePresence>
+
+          {/* Desktop drag handle between chat and left side (chart or exec) */}
           {!isMobile && isChatOpen && (
             <div
               onPointerDown={(e) => {
@@ -418,7 +493,8 @@ export default function Home() {
                 const minChart = 400;
                 const onMove = (ev: PointerEvent) => {
                   let proposedSidebar = rect.right - ev.clientX;
-                  proposedSidebar = Math.max(minSidebar, Math.min(total - minChart, proposedSidebar));
+                  const occupiedLeft = isExecOpen ? execWidth : 0;
+                  proposedSidebar = Math.max(minSidebar, Math.min(total - occupiedLeft - minChart, proposedSidebar));
                   setSidebarWidth(proposedSidebar);
                   try { (window as any).chartAPI?.resizeToContainer?.(); } catch {}
                   try { window.dispatchEvent(new Event('resize')); } catch {}
@@ -434,6 +510,39 @@ export default function Home() {
               }}
               className="absolute top-0 bottom-0 w-2 cursor-col-resize bg-neutral-900/40 hover:bg-neutral-700/60 rounded-sm"
               style={{ right: `${sidebarWidth}px`, zIndex: 40 }}
+            />
+          )}
+
+          {/* Desktop drag handle between chart and execution */}
+          {!isMobile && isExecOpen && (
+            <div
+              onPointerDown={(e) => {
+                const container = layoutRef.current;
+                if (!container) return;
+                e.preventDefault();
+                try { (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId); } catch {}
+                const rect = container.getBoundingClientRect();
+                const total = rect.width;
+                const minExec = 300;
+                const minChart = 400;
+                const onMove = (ev: PointerEvent) => {
+                  let proposedExec = rect.right - ev.clientX - (isChatOpen ? sidebarWidth : 0);
+                  proposedExec = Math.max(minExec, Math.min(total - (isChatOpen ? sidebarWidth : 0) - minChart, proposedExec));
+                  setExecWidth(proposedExec);
+                  try { (window as any).chartAPI?.resizeToContainer?.(); } catch {}
+                  try { window.dispatchEvent(new Event('resize')); } catch {}
+                };
+                const onUp = (ev: PointerEvent) => {
+                  try { (e.currentTarget as HTMLElement).releasePointerCapture(e.pointerId); } catch {}
+                  window.removeEventListener('pointermove', onMove as any);
+                  window.removeEventListener('pointerup', onUp as any);
+                  try { localStorage.setItem('kg_exec_width', String(execWidth)); } catch {}
+                };
+                window.addEventListener('pointermove', onMove as any);
+                window.addEventListener('pointerup', onUp as any);
+              }}
+              className="absolute top-0 bottom-0 w-2 cursor-col-resize bg-neutral-900/40 hover:bg-neutral-700/60 rounded-sm"
+              style={{ right: `${(isChatOpen ? sidebarWidth : 0) + execWidth}px`, zIndex: 40 }}
             />
           )}
         </div>

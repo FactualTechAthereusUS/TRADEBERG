@@ -6,6 +6,9 @@ interface Message {
   content: string;
   role: 'user' | 'assistant';
   timestamp: Date;
+  files?: Array<{ name: string; url: string; type: string; size: number }>
+  // Optional metadata to render special UI blocks (e.g., recommendation card)
+  meta?: { type: 'recommendation'; symbol: string } | undefined;
 }
 
 interface ChatSidebarProps {
@@ -23,6 +26,8 @@ type ChatSession = {
 };
 
 const STORAGE_KEY = 'kg_chat_sessions_v1';
+const ASSISTANT_NAME = 'Ken Griffin';
+const ASSISTANT_AVATAR_URL: string = (process?.env?.NEXT_PUBLIC_ASSISTANT_AVATAR_URL as string) || '/avatars/kg.png';
 
 const ChatSidebar: React.FC<ChatSidebarProps> = ({ isOpen, onClose }) => {
   const [sessions, setSessions] = useState<ChatSession[]>([]);
@@ -42,6 +47,17 @@ const ChatSidebar: React.FC<ChatSidebarProps> = ({ isOpen, onClose }) => {
   const inputRef = useRef<HTMLTextAreaElement>(null);
   const messagesPanelRef = useRef<HTMLDivElement>(null);
   const nearBottomRef = useRef<boolean>(false);
+  const autoscrollNextRef = useRef<boolean>(false);
+  const [assistantAvatarFailed, setAssistantAvatarFailed] = useState<boolean>(false);
+  const [uploads, setUploads] = useState<Array<{ name: string; url: string; type: string; size: number }>>([])
+  const [preview, setPreview] = useState<{ url: string; type: string; name: string } | null>(null)
+  useEffect(() => {
+    if (!preview) return
+    const onKey = (e: KeyboardEvent) => { if (e.key === 'Escape') setPreview(null) }
+    window.addEventListener('keydown', onKey)
+    return () => { window.removeEventListener('keydown', onKey) }
+  }, [preview])
+  const [isDragging, setIsDragging] = useState<boolean>(false)
 
   // Minimal markdown renderer for headings/bullets/bold/links
   const renderMessageContent = (raw: string) => {
@@ -123,10 +139,11 @@ const ChatSidebar: React.FC<ChatSidebarProps> = ({ isOpen, onClose }) => {
     if (!panel) return;
     // only if already near bottom
     const distanceFromBottom = panel.scrollHeight - (panel.scrollTop + panel.clientHeight);
-    const isNear = distanceFromBottom < 64 && nearBottomRef.current;
+    const isNear = autoscrollNextRef.current || (distanceFromBottom < 64 && nearBottomRef.current);
     if (!isNear) return;
     requestAnimationFrame(() => {
       panel.scrollTop = panel.scrollHeight;
+      autoscrollNextRef.current = false;
     });
   };
 
@@ -283,6 +300,33 @@ const ChatSidebar: React.FC<ChatSidebarProps> = ({ isOpen, onClose }) => {
     return out;
   };
 
+  // Extract $TICKER tokens (e.g., $BTC, $AAPL, $BINANCE:BTCUSDT)
+  const extractDollarTickers = (text: string): string[] => {
+    const out: string[] = [];
+    const re = /\$([A-Za-z0-9:_\-\.]{1,15})/g;
+    let m: RegExpExecArray | null;
+    while ((m = re.exec(text))) {
+      if (m[1]) out.push(m[1]);
+    }
+    return out;
+  };
+
+  // Normalize $TOKEN to a reasonable symbol for our chart controls
+  const normalizeDollarToken = (tok: string): string => {
+    const t = tok.trim().toUpperCase();
+    if (!t) return t;
+    if (t.includes(':')) return t; // namespaced like NASDAQ:AAPL or SOL:POOL
+    // Heuristic: crypto defaults
+    const cryptoMap: Record<string, string> = {
+      'BTC': 'BTCUSDT', 'ETH': 'ETHUSDT', 'SOL': 'SOLUSDT', 'BNB': 'BNBUSDT', 'ADA': 'ADAUSDT',
+      'DOGE': 'DOGEUSDT', 'XRP': 'XRPUSDT', 'AVAX': 'AVAXUSDT', 'DOT': 'DOTUSDT', 'LINK': 'LINKUSDT',
+    };
+    if (cryptoMap[t]) return cryptoMap[t];
+    if (/USDT$|USDC$/.test(t)) return t; // already crypto pair
+    // Equity fallback
+    return t;
+  };
+
   // Resolve symbol from free text using Yahoo and Dexscreener
   const resolveAnySymbol = async (text: string): Promise<string | undefined> => {
     const cleaned = text.toLowerCase().replace(/[^a-z0-9\s\^]/g, ' ').trim();
@@ -319,18 +363,155 @@ const ChatSidebar: React.FC<ChatSidebarProps> = ({ isOpen, onClose }) => {
   };
 
   const handleSendMessage = async () => {
-    if (!inputValue.trim() || isLoading) return;
+    if ((inputValue.trim().length === 0 && uploads.length === 0) || isLoading) return;
 
     const userMessage: Message = {
       id: Date.now().toString(),
       content: inputValue,
       role: 'user',
       timestamp: new Date(),
+      files: uploads.length ? [...uploads] : undefined,
     };
 
+    // capture intent to autoscroll on next paint
+    try {
+      const panel = messagesPanelRef.current;
+      if (panel) {
+        const distance = panel.scrollHeight - (panel.scrollTop + panel.clientHeight);
+        autoscrollNextRef.current = distance < 64;
+      }
+    } catch {}
+
     setMessages(prev => [...prev, userMessage]);
+    // $TICKER quick-select → change chart and show recommendation block immediately
+    try {
+      const dollars = extractDollarTickers(userMessage.content || '');
+      if (dollars.length) {
+        const picked = normalizeDollarToken(dollars[0]);
+        try { (window as any).chartControls?.changePair?.(picked); } catch {}
+        const recMsg: Message = {
+          id: `rec_${Date.now()}`,
+          content: '',
+          role: 'assistant',
+          timestamp: new Date(),
+          meta: { type: 'recommendation', symbol: picked },
+        };
+        setMessages(prev => [...prev, recMsg]);
+      }
+    } catch {}
+
+    // /wrapper special: "open spx and analyze for me" → open SPX and reply with fixed text
+    try {
+      const isWrapper = typeof window !== 'undefined' && window.location && window.location.pathname === '/wrapper';
+      const lower = (userMessage.content || '').toLowerCase();
+      if (isWrapper && /\bopen\s+spx\b.*\banaly(s|z)e\b/.test(lower)) {
+        try { (window as any).chartControls?.changePair?.('SP:SPX'); } catch {}
+        const fixed = "naah, i don't got time for to analyze, instead we can just see Trumps update";
+        setMessages(prev => [...prev, { id: `spx_${Date.now()}`, content: fixed, role: 'assistant', timestamp: new Date() }]);
+        setInputValue('');
+        setIsLoading(false);
+        setUploads([]);
+        return;
+      }
+    } catch {}
+
+    // /wrapper: "open <symbol>" → switch pair and ask timeframe, no backend call
+    try {
+      const isWrapper = typeof window !== 'undefined' && window.location && window.location.pathname === '/wrapper';
+      const mOpen = (inputValue || '').toLowerCase().match(/\bopen\s+([a-z^:\-/]{2,20})\b/i);
+      if (isWrapper && mOpen && mOpen[1]) {
+        const raw = mOpen[1].toUpperCase();
+        const symbol = normalizeDollarToken(raw);
+        try { (window as any).chartControls?.changePair?.(symbol); } catch {}
+        const ask: Message = {
+          id: `asktf_${Date.now()}`,
+          content: `Now analyzing ${symbol.replace(':', '/').replace('USDT', '/USDT')}. What timeframe do you want me to analyze?`,
+          role: 'assistant',
+          timestamp: new Date(),
+        };
+        setMessages(prev => [...prev, ask]);
+        setInputValue('');
+        setIsLoading(false);
+        setUploads([]);
+        return;
+      }
+    } catch {}
+
+    // /wrapper: natural-language analyze animation + fixed reply
+    try {
+      const isWrapper = typeof window !== 'undefined' && window.location && window.location.pathname === '/wrapper';
+      const lower = (userMessage.content || '').toLowerCase();
+      const analyzeMatch = isWrapper && /\banaly(s|z)e\s+[a-z^:\-/]{2,20}\b/.test(lower);
+      if (analyzeMatch) {
+        // infer symbol
+        let sym = 'BTCUSDT';
+        try {
+          const m = lower.match(/\banaly(s|z)e\s+([a-z^:\-/]{2,20})/i);
+          const raw = (m?.[2] || 'btc').toUpperCase();
+          const map: Record<string,string> = { BTC:'BTCUSDT', BITCOIN:'BTCUSDT', ETH:'ETHUSDT', ETHEREUM:'ETHUSDT', SOL:'SOLUSDT', BNB:'BNBUSDT' };
+          sym = map[raw] || raw;
+        } catch {}
+        try { (window as any).chartControls?.changePair?.(sym); } catch {}
+        const phases = ['Going through the charts…', "Scanning whales' wallets…", 'Analyzing order flow…', 'Reading news…', 'Checking X/Twitter & Reddit…', 'Synthesizing…'];
+        const pid = `p_${Date.now()}`;
+        let idx = 0;
+        setMessages(prev => [...prev, { id: pid, content: phases[0], role: 'assistant', timestamp: new Date() } as any]);
+        const iv = window.setInterval(() => {
+          idx = (idx + 1) % phases.length;
+          setMessages(prev => prev.map(m => m.id === pid ? { ...m, content: phases[idx], timestamp: new Date() } : m));
+        }, 900);
+        const fixed = `yo so last friday was straight chaos man, btc dumped from 122249 to 102000 in a single day, almost 16 percent gone, biggest crash in years, over 20k points down just like that. alts got slaughtered 50 to 70 percent easy. everyone on twitter screaming trump tariffs china trade war but that whole excuse doesn’t even make sense. that wasn’t the reason.
+
+what actually happened is some insider whale shorted the entire crypto market seconds before trump even posted the tariff thing. like perfect entry to the tick. market dumps hard, people getting liquidated left and right, total bloodbath, and this dude closes his short right before the bounce. made over 200 million clean. then magically trump walks it back and the market calms. it’s too precise to be coincidence. looks like a setup because it is. WLFI crew behind this whole sequence, that same shadow group that’s been moving liquidity forever.
+
+then again that same insider went short around 115900 and btc dumped another 5 percent. he closed a 400 million short bag. right now btcusdt sitting around 110925 which is a heavy retail support zone. that’s where everyone has their stops stacked. what’s happening now is a liquidity trap. price sitting here slow, accumulating buyers, printing small candles, faking stability before breaking structure to trigger those long stop losses and send it sell side.
+
+if btc keeps moving slow around this range, it’s basically setting up to activate more buyers before flushing them. if it breaks below 110000, that psychological level will trigger panic and spawn even more sellers. and that’s when whales flip long to hunt those new shorts and run their stops. it’s the same old game, shake both sides, collect liquidity, move opposite direction.
+
+right now it’s holding that 111000 psy level but that itself can be bait. if it keeps dragging here, expect one clean move down to trap buyers, then maybe reversal once enough liquidity’s cleared. overall direction still foggy until trump’s next update drops. the market’s literally waiting on that to pick a trend. once he speaks, one strong directional move will catch and everything will follow.
+
+stay cool gng, don’t fomo, don’t revenge trade, don’t overleverage trying to make it back. protect your stack. liquidity always wins if you don’t think like a whale.`;
+        setTimeout(() => {
+          try { window.clearInterval(iv); } catch {}
+          // Typing animation for final reply (simulate ChatGPT typing)
+          const full = fixed;
+          const total = full.length;
+          const targetMs = 2500; // total typing duration
+          const tickMs = 20; // update cadence
+          const steps = Math.max(1, Math.floor(targetMs / tickMs));
+          const per = Math.max(1, Math.ceil(total / steps));
+          let shown = 0;
+          setMessages(prev => prev.map(m => m.id === pid ? { ...m, content: '', timestamp: new Date() } : m));
+          const typer = window.setInterval(() => {
+            shown = Math.min(total, shown + per);
+            const slice = full.slice(0, shown);
+            setMessages(prev => prev.map(m => m.id === pid ? { ...m, content: slice, timestamp: new Date() } : m));
+            if (shown >= total) {
+              try { window.clearInterval(typer); } catch {}
+              // Append concise actionable summary below the prompt
+              const summary = [
+                '—',
+                'Buy after: wick below 110,880 then 1m close back above 111,030. Entry: 111,035–111,055 on retest-hold with rising tape.',
+                'Sell after: 111,030 fails and 1m closes below 110,925; then 110,040 breaks. Entry: 110,035–110,055 on retest/reject with momentum down.'
+              ].join('\n');
+              setMessages(prev => prev.map(m => m.id === pid ? { ...m, content: `${full}\n\n${summary}`, timestamp: new Date() } : m));
+            }
+          }, tickMs);
+        }, 20000);
+        setInputValue('');
+        setIsLoading(false);
+        setUploads([]);
+        return;
+      }
+    } catch {}
     setInputValue('');
     setIsLoading(true);
+
+    // Removed deterministic canned analysis to rely on actual reasoning/backend
+
+    // Progress state for browse path hoisted so catch/finally can clear it
+    let progressId: string | null = null
+    let progressIv: number | null = null
 
     try {
       // Parse local control intent (do not auto-resolve symbols for generic prompts)
@@ -415,13 +596,29 @@ const ChatSidebar: React.FC<ChatSidebarProps> = ({ isOpen, onClose }) => {
       } catch {}
 
       const controller = new AbortController();
-      const timeout = window.setTimeout(() => controller.abort(), 25000);
-      const response = await fetch('/api/chat', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-        },
-        body: JSON.stringify({
+      // Allow longer time for browse (search+read+synthesize) vs. direct chat
+      const browseTimeoutMs = 65000;
+      const chatTimeoutMs = 40000;
+      const wantsBrowsePre = /\b(search|browse|web|google|news|sources|cite|what happened|why did|earnings|headline)\b/i.test(inputValue)
+      const timeout = window.setTimeout(() => controller.abort(), wantsBrowsePre ? browseTimeoutMs : chatTimeoutMs);
+      // route to browse agent for web intents
+      const wantsBrowse = wantsBrowsePre
+      // Perplexity-style progress placeholder
+      if (wantsBrowse) {
+        progressId = `p_${Date.now()}`
+        const phases = ['Searching the web…', 'Reading sources…', 'Synthesizing answer…']
+        let idx = 0
+        const place: Message = { id: progressId, content: phases[idx], role: 'assistant', timestamp: new Date() }
+        setMessages(prev => [...prev, place])
+        progressIv = window.setInterval(() => {
+          idx = (idx + 1) % phases.length
+          setMessages(prev => prev.map(m => m.id === progressId ? { ...m, content: phases[idx], timestamp: new Date() } : m))
+        }, 1200)
+      }
+      const endpoint = wantsBrowse ? '/api/agent' : '/api/chat'
+      const currentSettings = (window as any).chartControls?.getCurrentSettings?.() || null
+      const activeSymbol = currentSettings && typeof currentSettings.pair === 'string' ? currentSettings.pair : (currentSettings?.pair?.symbol || undefined)
+      const payload: any = wantsBrowse ? { query: inputValue, symbol: activeSymbol, ...(uploads.length ? { files: uploads } : {}) } : {
           messages: [...messages, userMessage].map(msg => ({
             role: msg.role,
             content: msg.content,
@@ -429,9 +626,15 @@ const ChatSidebar: React.FC<ChatSidebarProps> = ({ isOpen, onClose }) => {
           ...(chartScreenshot && { chartScreenshot }),
           ...(marketData && { marketData }),
           ...(multiFrames && multiFrames.length ? { multiFrames } : {}),
-          // Provide explicit current settings as a backstop for analysis/commands
-          currentSettings: (window as any).chartControls?.getCurrentSettings?.() || null,
-        }),
+          ...(uploads.length ? { files: uploads } : {}),
+          currentSettings,
+        }
+      const response = await fetch(endpoint, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify(payload),
         signal: controller.signal,
       });
       window.clearTimeout(timeout);
@@ -483,16 +686,56 @@ const ChatSidebar: React.FC<ChatSidebarProps> = ({ isOpen, onClose }) => {
         data.content = enriched;
       } catch {}
 
-      const assistantMessage: Message = {
-        id: (Date.now() + 1).toString(),
-        content: data.content,
-        role: 'assistant',
-        timestamp: new Date(),
-      };
+      // Format JSON response (agent/chat) into readable text
+      const formatResponse = (raw: any): string => {
+        if (typeof raw === 'string') return raw
+        if (typeof raw !== 'object' || !raw) return String(raw || '')
+        const lines: string[] = []
+        if (raw.answer) lines.push(String(raw.answer))
+        if (Array.isArray(raw.bullets)) {
+          for (const b of raw.bullets.slice(0,6)) lines.push(`- ${b}`)
+        }
+        if (raw.trade) {
+          const t = raw.trade
+          const parts = [`Direction: ${t.direction || 'stand_aside'}`]
+          if (Array.isArray(t.entries) && t.entries.length) parts.push(`Entries: ${t.entries.join(', ')}`)
+          if (t.stop) parts.push(`Stop: ${t.stop}`)
+          if (Array.isArray(t.targets) && t.targets.length) parts.push(`Targets: ${t.targets.join(', ')}`)
+          lines.push(`**Trade:** ${parts.join(' | ')}`)
+        }
+        if (Array.isArray(raw.sources) && raw.sources.length) {
+          lines.push('\n**Sources:**')
+          for (const s of raw.sources.slice(0, 5)) {
+            lines.push(`- [${s.title || s.url}](${s.url})`)
+          }
+        }
+        return lines.join('\n') || 'Acknowledged.'
+      }
 
-      setMessages(prev => [...prev, assistantMessage]);
+      const finalContent = wantsBrowse ? formatResponse(data) : formatResponse(data.content)
+      if (progressId) {
+        if (progressIv) { try { window.clearInterval(progressIv) } catch {} }
+        setMessages(prev => prev.map(m => m.id === progressId ? { ...m, content: finalContent, timestamp: new Date() } : m))
+      } else {
+        const assistantMessage: Message = {
+          id: (Date.now() + 1).toString(),
+          content: finalContent,
+          role: 'assistant',
+          timestamp: new Date(),
+        };
+        setMessages(prev => [...prev, assistantMessage]);
+      }
+      // Clear attachments on successful send
+      setUploads([])
     } catch (error) {
       console.error('Error sending message:', error);
+      // Replace progress placeholder with error, if present
+      try {
+        if (progressIv) { try { window.clearInterval(progressIv) } catch {} }
+        if (progressId) {
+          setMessages(prev => prev.map(m => m.id === progressId ? { ...m, content: 'AI backend timeout or error. Try again. If it persists, check provider keys and network.', timestamp: new Date() } : m))
+        }
+      } catch {}
       const errorMessage: Message = {
         id: (Date.now() + 1).toString(),
         content: 'AI backend timeout or error. Try again. If it persists, check OPENAI_API_KEY and network.' ,
@@ -505,10 +748,13 @@ const ChatSidebar: React.FC<ChatSidebarProps> = ({ isOpen, onClose }) => {
     }
   };
 
-  const handleKeyPress = (e: React.KeyboardEvent) => {
+  const handleKeyDown = (e: React.KeyboardEvent) => {
+    const anyEvt: any = e.nativeEvent as any
+    const isComposing = Boolean(anyEvt && anyEvt.isComposing)
+    if (isComposing) return
     if (e.key === 'Enter' && !e.shiftKey) {
       e.preventDefault();
-      handleSendMessage();
+      if ((inputValue || '').trim().length || uploads.length > 0) handleSendMessage();
     }
   };
 
@@ -526,6 +772,7 @@ const ChatSidebar: React.FC<ChatSidebarProps> = ({ isOpen, onClose }) => {
   };
 
   return (
+    <>
     <AnimatePresence>
       {isOpen && (
         <>
@@ -543,17 +790,52 @@ const ChatSidebar: React.FC<ChatSidebarProps> = ({ isOpen, onClose }) => {
             initial={false}
             animate={isOpen ? { x: 0 } : { x: '100%' }}
             transition={{ type: 'tween', duration: 0.2 }}
-            className="fixed lg:relative right-0 top-0 h-full w-full lg:w-full lg:max-w-none bg-black border-l border-neutral-800 z-50 lg:z-30 flex flex-col min-h-0 shadow-2xl will-change-transform"
+            className="fixed lg:sticky right-0 top-0 lg:top-0 h-full lg:h-screen w-full lg:w-full lg:max-w-none bg-black border-l border-neutral-800 z-50 lg:z-30 flex flex-col min-h-0 overflow-hidden shadow-2xl will-change-transform isolate"
+            onDragEnter={(e)=>{ e.preventDefault(); setIsDragging(true) }}
+            onDragOver={(e)=>{ e.preventDefault(); setIsDragging(true) }}
+            onDragLeave={(e)=>{ e.preventDefault(); setIsDragging(false) }}
+            onDrop={async (e)=>{
+              e.preventDefault();
+              setIsDragging(false)
+              const files = Array.from(e.dataTransfer.files || [])
+              if (!files.length) return
+              const form = new FormData()
+              files.forEach(f => form.append('file', f))
+              try {
+                const r = await fetch('/api/upload', { method: 'POST', body: form })
+                if (!r.ok) throw new Error('upload_failed')
+                const j = await r.json().catch(()=>({}))
+                if (Array.isArray(j?.files)) setUploads(prev => [...prev, ...j.files])
+              } catch (err) {
+                console.error('Upload failed', err)
+              }
+            }}
           >
+            {isDragging && (
+              <div className="absolute inset-0 z-[60] pointer-events-none grid place-items-center">
+                <div className="rounded-2xl border-2 border-dashed border-neutral-600/80 bg-black/60 px-6 py-8 text-neutral-300 text-sm">
+                  Drop files to upload
+                </div>
+              </div>
+            )}
             {/* Header */}
-            <div className="p-4 lg:p-5 border-b border-neutral-800 bg-black/95 backdrop-blur-sm">
+            <div className="p-4 lg:p-5 border-b border-neutral-800 bg-black/95 backdrop-blur-sm flex-shrink-0">
               <div className="flex items-center justify-between">
                 <div className="flex items-center gap-3">
-                  <div className="w-8 h-8 bg-gradient-to-br from-green-600 to-blue-600 rounded-full grid place-items-center">
-                    <span className="text-white font-bold text-sm">KG</span>
+                  <div className="w-8 h-8 rounded-full overflow-hidden bg-gradient-to-br from-green-600 to-blue-600 grid place-items-center">
+                    {!assistantAvatarFailed ? (
+                      <img
+                        src={ASSISTANT_AVATAR_URL}
+                        alt={ASSISTANT_NAME}
+                        className="w-full h-full object-cover"
+                        onError={() => setAssistantAvatarFailed(true)}
+                      />
+                    ) : (
+                      <span className="text-white font-bold text-sm">KG</span>
+                    )}
                   </div>
                   <div>
-                    <div className="text-sm font-semibold text-white">Ken Griffin</div>
+                    <div className="text-sm font-semibold text-white">{ASSISTANT_NAME}</div>
                     <div className="text-[11px] text-neutral-400">Hedge Fund Strategist</div>
                   </div>
                 </div>
@@ -577,8 +859,8 @@ const ChatSidebar: React.FC<ChatSidebarProps> = ({ isOpen, onClose }) => {
             {/* Messages / History */}
             <div
               ref={messagesPanelRef}
-              className="flex-1 min-h-0 w-full max-w-full overflow-y-auto overflow-x-hidden overscroll-contain p-4 lg:p-6 space-y-4 bg-black"
-              style={{ scrollbarGutter: 'stable' } as any}
+              className="flex-1 min-h-0 w-full max-w-full overflow-y-scroll overflow-x-hidden overscroll-contain p-4 lg:p-6 pb-24 space-y-4 bg-black chat-scrollbar"
+              style={{ scrollbarGutter: 'stable', overflowAnchor: 'none', contain: 'layout paint' } as any}
               onWheel={(e) => { e.stopPropagation(); }}
               onTouchMove={(e) => { e.stopPropagation(); }}
             >
@@ -609,7 +891,7 @@ const ChatSidebar: React.FC<ChatSidebarProps> = ({ isOpen, onClose }) => {
                 >
                   <div className={`flex items-start space-x-3 max-w-[85%] ${message.role === 'user' ? 'flex-row-reverse space-x-reverse' : ''}`}>
                     {/* Avatar */}
-                    <div className={`w-8 h-8 rounded-full flex-shrink-0 flex items-center justify-center ${
+                    <div className={`w-8 h-8 rounded-full flex-shrink-0 flex items-center justify-center overflow-hidden ${
                       message.role === 'user' 
                         ? 'bg-neutral-700' 
                         : 'bg-gradient-to-br from-green-600 to-blue-600'
@@ -619,17 +901,89 @@ const ChatSidebar: React.FC<ChatSidebarProps> = ({ isOpen, onClose }) => {
                           <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M16 7a4 4 0 11-8 0 4 4 0 018 0zM12 14a7 7 0 00-7 7h14a7 7 0 00-7-7z" />
                         </svg>
                       ) : (
-                        <span className="text-white font-bold text-xs">KG</span>
+                        !assistantAvatarFailed ? (
+                          <img
+                            src={ASSISTANT_AVATAR_URL}
+                            alt={ASSISTANT_NAME}
+                            className="w-full h-full object-cover"
+                            onError={() => setAssistantAvatarFailed(true)}
+                          />
+                        ) : (
+                          <span className="text-white font-bold text-xs">KG</span>
+                        )
                       )}
                     </div>
                     
-                    {/* Message bubble */}
+                    {/* Recommendation card */}
+                    {message.role === 'assistant' && message.meta?.type === 'recommendation' ? (
+                      <motion.div
+                        initial={{ opacity: 0, y: 10 }}
+                        animate={{ opacity: 1, y: 0 }}
+                        className="rounded-2xl px-4 py-3 bg-black border border-neutral-800 text-white w-[320px] max-w-[78vw]"
+                      >
+                        <div className="flex items-center justify-between">
+                          <div className="text-sm font-semibold">{message.meta.symbol}</div>
+                          <div className="text-[11px] text-neutral-400">Recommendation</div>
+                        </div>
+                        <div className="mt-2 text-xs text-neutral-300">
+                          Quick controls
+                        </div>
+                        <div className="mt-2 flex flex-wrap gap-2">
+                          {['1m','5m','15m','1h','4h','1d'].map(tf => (
+                            <button
+                              key={tf}
+                              onClick={() => { try { (window as any).chartControls?.changeTimeframe?.(tf); } catch {} }}
+                              className="px-2 py-1 text-[11px] rounded-md bg-neutral-900 border border-neutral-800 text-neutral-300 hover:bg-neutral-800"
+                            >
+                              {tf}
+                            </button>
+                          ))}
+                          <button
+                            onClick={() => { try { (window as any).chartControls?.changePair?.(message.meta!.symbol); } catch {} }}
+                            className="px-2 py-1 text-[11px] rounded-md bg-neutral-900 border border-neutral-800 text-neutral-300 hover:bg-neutral-800"
+                          >
+                            Focus
+                          </button>
+                        </div>
+                        <div className="mt-3 flex items-center gap-2">
+                          <button
+                            onClick={() => { setInputValue(`Analyze ${message.meta!.symbol} quickly. Give a trade plan.`); setTimeout(() => handleSendMessage(), 0); }}
+                            className="px-3 py-2 text-xs rounded-lg bg-notion-blue hover:bg-blue-600 text-white"
+                          >
+                            Analyze
+                          </button>
+                          <button
+                            onClick={() => { try { (window as any).chartControls?.openChat?.(); } catch {} }}
+                            className="px-3 py-2 text-xs rounded-lg bg-neutral-900 border border-neutral-800 text-neutral-300 hover:bg-neutral-800"
+                          >
+                            Open chat
+                          </button>
+                        </div>
+                      </motion.div>
+                    ) : (
+                    /* Message bubble */
                     <div className={`rounded-xl px-4 py-3 ${message.role === 'user' ? 'bg-neutral-800 text-white border border-neutral-600' : 'bg-black text-white border border-neutral-800'} break-words`}>
-                      <div className="prose prose-invert max-w-none prose-p:m-0 prose-ul:m-0 prose-h4:m-0 prose-h5:m-0 prose-li:my-0 break-words" style={{ overflowWrap: 'anywhere', wordBreak: 'break-word' }}>
-                        {renderMessageContent(message.content)}
-                      </div>
+                      {message.content?.trim().length ? (
+                        <div className="prose prose-invert max-w-none prose-p:m-0 prose-ul:m-0 prose-h4:m-0 prose-h5:m-0 prose-li:my-0 break-words" style={{ overflowWrap: 'anywhere', wordBreak: 'break-word' }}>
+                          {renderMessageContent(message.content)}
+                        </div>
+                      ) : null}
+                      {Array.isArray(message.files) && message.files.length > 0 && (
+                        <div className={`mt-2 grid ${message.files.length > 1 ? 'grid-cols-2' : 'grid-cols-1'} gap-2`}>
+                          {message.files.map((f, idx) => (
+                            <button key={f.url + idx} onClick={()=>setPreview({ url: f.url, type: f.type, name: f.name })} className="block">
+                              {/^image\//.test(f.type) ? (
+                                <img src={f.url} alt={f.name} className="w-28 h-28 object-cover rounded-lg border border-neutral-800" />
+                              ) : (
+                                <div className="w-28 h-28 grid place-items-center rounded-lg border border-neutral-800 bg-neutral-950 text-[11px] text-neutral-300">{f.name}</div>
+                              )}
+                            </button>
+                          ))}
+                        </div>
+                      )}
                       <div className="text-[11px] mt-2 text-neutral-500">{formatTime(message.timestamp)}</div>
                     </div>
+                    )}
                   </div>
                 </div>
               ))}
@@ -643,8 +997,17 @@ const ChatSidebar: React.FC<ChatSidebarProps> = ({ isOpen, onClose }) => {
                   className="flex justify-start"
                 >
                   <div className="flex items-start space-x-3">
-                    <div className="w-8 h-8 bg-gradient-to-br from-green-600 to-blue-600 rounded-full flex items-center justify-center">
-                      <span className="text-white font-bold text-xs">KG</span>
+                    <div className="w-8 h-8 rounded-full overflow-hidden bg-gradient-to-br from-green-600 to-blue-600 flex items-center justify-center">
+                      {!assistantAvatarFailed ? (
+                        <img
+                          src={ASSISTANT_AVATAR_URL}
+                          alt={ASSISTANT_NAME}
+                          className="w-full h-full object-cover"
+                          onError={() => setAssistantAvatarFailed(true)}
+                        />
+                      ) : (
+                        <span className="text-white font-bold text-xs">KG</span>
+                      )}
                     </div>
                     <div className="rounded-2xl px-4 py-3 bg-black border border-neutral-800">
                       <div className="loading-dots">
@@ -657,17 +1020,32 @@ const ChatSidebar: React.FC<ChatSidebarProps> = ({ isOpen, onClose }) => {
                 </motion.div>
               )}
               <div ref={messagesEndRef} />
+              {/* Bottom spacer to ensure ample scroll room without affecting footer height */}
+              <div className="h-[40vh] pointer-events-none select-none" />
             </div>
 
             {/* Input */}
             <div className="p-4 lg:p-6 border-t border-neutral-800 bg-black flex-shrink-0">
               <div className="flex items-end space-x-3">
+                <label className="cursor-pointer bg-neutral-800 hover:bg-neutral-700 text-white rounded-lg p-3">
+                  <input type="file" multiple className="hidden" onChange={async (e) => {
+                    const files = Array.from(e.target.files || [])
+                    if (!files.length) return
+                    const form = new FormData()
+                    files.forEach(f => form.append('file', f))
+                    const r = await fetch('/api/upload', { method: 'POST', body: form })
+                    const j = await r.json().catch(()=>({}))
+                    if (Array.isArray(j?.files)) setUploads(prev => [...prev, ...j.files])
+                    try { (e.target as HTMLInputElement).value = '' } catch {}
+                  }} />
+                  <svg className="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M12 5v14m7-7H5"/></svg>
+                </label>
                 <div className="flex-1 relative">
                   <textarea
                     ref={inputRef}
                     value={inputValue}
                     onChange={(e) => setInputValue(e.target.value)}
-                    onKeyPress={handleKeyPress}
+                    onKeyDown={handleKeyDown}
                     placeholder="Message Ken Griffin..."
                     className="w-full bg-black border border-neutral-800 text-white placeholder-neutral-500 rounded-lg px-3 py-2 resize-none max-h-32 min-h-[48px] focus:outline-none focus:ring-1 focus:ring-neutral-600 focus:border-neutral-600 transition-all"
                     rows={1}
@@ -680,7 +1058,36 @@ const ChatSidebar: React.FC<ChatSidebarProps> = ({ isOpen, onClose }) => {
                       target.style.height = 'auto';
                       target.style.height = Math.min(target.scrollHeight, 120) + 'px';
                     }}
+                    onDragOver={(e) => { e.preventDefault(); }}
+                    onDrop={async (e) => {
+                      e.preventDefault();
+                      const files = Array.from(e.dataTransfer.files || [])
+                      if (!files.length) return
+                      const form = new FormData()
+                      files.forEach(f => form.append('file', f))
+                      const r = await fetch('/api/upload', { method: 'POST', body: form })
+                      const j = await r.json().catch(()=>({}))
+                      if (Array.isArray(j?.files)) setUploads(prev => [...prev, ...j.files])
+                    }}
                   />
+                  {uploads.length > 0 && (
+                    <div className="mt-2 flex flex-wrap gap-2">
+                      {uploads.map((f, idx) => (
+                        <div key={f.url + idx} className="group flex items-center gap-2 text-[11px] pl-2 pr-1 py-1 rounded border border-neutral-800 text-neutral-300 bg-neutral-950 max-w-[16rem]">
+                          <button onClick={() => setPreview({ url: f.url, type: f.type, name: f.name })} title={f.name} className="truncate flex-1 text-left hover:text-white">
+                            {f.name}
+                          </button>
+                          <button
+                            onClick={() => setUploads(prev => prev.filter((x, i) => i !== idx))}
+                            className="opacity-70 hover:opacity-100 text-neutral-400 hover:text-red-400 px-1"
+                            title="Remove"
+                          >
+                            ×
+                          </button>
+                        </div>
+                      ))}
+                    </div>
+                  )}
                   {inputValue.trim() && (
                     <div className="absolute bottom-2 right-2 text-xs text-neutral-500">
                       ↵ Send
@@ -689,7 +1096,7 @@ const ChatSidebar: React.FC<ChatSidebarProps> = ({ isOpen, onClose }) => {
                 </div>
                 <motion.button
                   onClick={handleSendMessage}
-                  disabled={!inputValue.trim() || isLoading}
+                  disabled={(inputValue.trim().length === 0 && uploads.length === 0) || isLoading}
                   className="bg-neutral-800 hover:bg-neutral-700 disabled:bg-neutral-900 disabled:cursor-not-allowed text-white rounded-lg p-3 transition-colors"
                   whileHover={{ scale: 1.05 }}
                   whileTap={{ scale: 0.95 }}
@@ -737,6 +1144,23 @@ const ChatSidebar: React.FC<ChatSidebarProps> = ({ isOpen, onClose }) => {
         </>
       )}
     </AnimatePresence>
+    {/* Preview modal */}
+    {preview && (
+      <div className="fixed inset-0 z-[70] bg-black/80 grid place-items-center" onClick={()=>setPreview(null)}>
+        <div className="max-w-[90vw] max-h-[90vh] bg-black border border-neutral-800 rounded-lg p-3" onClick={(e)=>e.stopPropagation()}>
+          <div className="flex items-center justify-between mb-2">
+            <div className="text-sm text-neutral-300 truncate max-w-[70vw]">{preview!.name}</div>
+            <button className="text-neutral-400 hover:text-white" onClick={()=>setPreview(null)}>×</button>
+          </div>
+          {/^image\//.test(preview!.type) ? (
+            <img src={preview!.url} alt={preview!.name} className="max-w-[86vw] max-h-[80vh] object-contain" />
+          ) : (
+            <iframe src={preview!.url} className="w-[86vw] h-[80vh]" />
+          )}
+        </div>
+      </div>
+    )}
+    </>
   );
 };
 

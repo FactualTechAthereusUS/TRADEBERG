@@ -62,6 +62,26 @@ a {
   background: transparent;
 }
 
+/* Chat specific scrollbar (dark, visible) */
+.chat-scrollbar::-webkit-scrollbar {
+  width: 10px;
+}
+.chat-scrollbar::-webkit-scrollbar-track {
+  background: #0a0a0a;
+}
+.chat-scrollbar::-webkit-scrollbar-thumb {
+  background: #2a2a2a;
+  border-radius: 8px;
+  border: 2px solid #0a0a0a;
+}
+.chat-scrollbar::-webkit-scrollbar-thumb:hover {
+  background: #3a3a3a;
+}
+.chat-scrollbar {
+  scrollbar-color: #2a2a2a #0a0a0a;
+  scrollbar-width: thin;
+}
+
 /* Chart container */
 .chart-container {
   width: 100%;

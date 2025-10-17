@@ -225,6 +225,15 @@ export default function Wrapper() {
             return [s, `NASDAQ:${s}`, `NYSE:${s}`];
           };
 
+          const symbolMatch = (now: string, requested: string, candidate: string) => {
+            const upNow = (now || '').toUpperCase();
+            const req = (requested || '').toUpperCase();
+            const candCore = (candidate || '').toUpperCase().split(':').pop() || '';
+            const alt1 = req.replace(/USDT$/, 'USD');
+            const alt2 = req.replace(/USD$/, 'USDT');
+            return upNow.includes(req) || upNow.includes(candCore) || upNow.includes(alt1) || upNow.includes(alt2);
+          };
+
           const applySymbolWithVerification = async (symbol: string) => {
             try {
               const chart = widget?.chart?.();
@@ -238,7 +247,7 @@ export default function Wrapper() {
                   for (let i = 0; i < 8; i++) {
                     await new Promise(r => setTimeout(r, 50));
                     const now = chart.symbol?.();
-                    if (now && now.toUpperCase().includes(symbol.toUpperCase())) {
+                    if (now && symbolMatch(now, symbol, cand)) {
                       try { chart.executeActionById?.('chartReset'); } catch {}
                       try { (window as any).tvWidget?.resize?.(); } catch {}
                       return;
@@ -248,6 +257,24 @@ export default function Wrapper() {
               }
               // If nothing matched, revert
               if (before) try { chart.setSymbol(before, () => {}); } catch {}
+              // HARD FALLBACK: swap to iframe embed with requested symbol
+              try {
+                if (widgetContainerRef.current) {
+                  const container = widgetContainerRef.current;
+                  container.innerHTML = '';
+                  const iframe = document.createElement('iframe');
+                  const curRes = chart?.resolution?.() || tvResolution;
+                  iframe.src = rebuildIframeUrl(symbol, mapToResolution(curRes));
+                  iframe.style.width = '100%';
+                  iframe.style.height = '100%';
+                  iframe.style.border = '0';
+                  iframe.loading = 'eager';
+                  container.appendChild(iframe);
+                  iframeRef.current = iframe;
+                  isIframeFallbackRef.current = true;
+                  try { installGlobals(); } catch {}
+                }
+              } catch {}
             } catch {}
           };
 
@@ -337,6 +364,26 @@ export default function Wrapper() {
                 console.error('Wrapper chart screenshot failed:', e);
                 return null;
               }
+            },
+            captureMultiFrame: async (frames: string[]): Promise<Array<{timeframe: string; image?: string; error?: string; timestamp?: string;}>> => {
+              const results: Array<{ timeframe: string; image?: string; error?: string; timestamp?: string; }> = [];
+              const current = (window as any).chartControls?.getCurrentSettings?.();
+              const original = current?.timeframe || tvResolution;
+              for (const tf of frames) {
+                try {
+                  await new Promise<void>((resolve) => {
+                    try { (window as any).chartControls?.changeTimeframe?.(tf); } catch {}
+                    setTimeout(() => resolve(), 350);
+                  });
+                  const img = await (window as any).chartAPI.captureScreenshot();
+                  results.push({ timeframe: tf, image: img || undefined, timestamp: new Date().toISOString() });
+                } catch (err: any) {
+                  results.push({ timeframe: tf, error: err?.message || 'capture_failed' });
+                }
+              }
+              // Restore original timeframe
+              try { (window as any).chartControls?.changeTimeframe?.(original); } catch {}
+              return results;
             },
             getCurrentData: () => {
               try {
@@ -455,8 +502,8 @@ export default function Wrapper() {
   // Resize handling: ensure widget reacts to container size changes and sidebar drags
   useEffect(() => {
     const emit = () => {
+      // Only resize the widget; do NOT dispatch window 'resize' here to avoid recursion
       try { (window as any).tvWidget?.resize?.(); } catch {}
-      try { window.dispatchEvent(new Event('resize')); } catch {}
     };
     let ro1: any = null;
     let ro2: any = null;
@@ -471,12 +518,11 @@ export default function Wrapper() {
       try { ro2.observe(widgetContainerRef.current); } catch {}
     }
     window.addEventListener('orientationchange', emit);
-    window.addEventListener('resize', emit);
+    // Avoid listening to 'resize' and dispatching from within emit to prevent call stack loops
     return () => {
       try { ro1 && ro1.disconnect && ro1.disconnect(); } catch {}
       try { ro2 && ro2.disconnect && ro2.disconnect(); } catch {}
       window.removeEventListener('orientationchange', emit);
-      window.removeEventListener('resize', emit);
     };
   }, []);
 
